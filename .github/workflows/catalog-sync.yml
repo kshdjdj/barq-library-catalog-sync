@@ -8,8 +8,9 @@ on:
     inputs:
       audit:
         description: Count entries without publishing
-        type: boolean
-        default: false
+        type: choice
+        options: ['false', 'true']
+        default: 'false'
       timer_run:
         description: Triggering catalog timer run
         type: string
@@ -112,6 +113,24 @@ jobs:
               else shows++;
             }
             console.log('Playlist read to EOF: ' + bytes + ' bytes');
+            // Only reconcile an undated name when the source lists one dated edition.
+            const years = new Map();
+            for (const key of titles.keys()) {
+              const base = key.replace(/ \((?:19|20)\d{2}\)$/,'');
+              if (base !== key) years.set(base, years.has(base) ? null : key);
+            }
+            let matched = 0, ambiguous = 0, conflicts = 0;
+            for (const [base, dated] of years) {
+              const row = titles.get(base);
+              if (!row || !titles.has(dated)) { if (row && !dated) ambiguous++; continue; }
+              const other = titles.get(dated);
+              if (row[3] && other[3] && row[3] !== other[3]) { conflicts++; continue; }
+              if (!other[3]) other[3] = row[3];
+              titles.delete(base);
+              if (row[2] === film) films--; else shows--;
+              matched++;
+            }
+            console.log('Audit year matches', JSON.stringify({matched,ambiguous,conflicts}));
             console.log('Audit totals', JSON.stringify({rawSeries:raw[0],rawFilms:raw[1],films,shows}));
             console.log('Audit before normalization', JSON.stringify({films:original[1].size,shows:original[0].size}));
             if (pending) throw new Error('Incomplete final M3U entry');
