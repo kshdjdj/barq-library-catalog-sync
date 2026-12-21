@@ -28,6 +28,7 @@ jobs:
     steps:
       - name: Fetch and refresh the catalog
         env:
+          AUTOMATIC: ${{ github.event_name == 'schedule' || inputs.timer_run != '' }}
           AUDIT: ${{ inputs.audit }}
           BARQ_CATALOG_UPLOAD_TOKEN: ${{ secrets.BARQ_CATALOG_UPLOAD_TOKEN }}
         run: |
@@ -42,6 +43,15 @@ jobs:
           const film = 'فيلم';
           const series = 'مسلسل';
           
+          function identity(title) {
+            const plain = title.normalize('NFKC').toLowerCase().replace(/[\u200b-\u200f\u202a-\u202e\ufeffـ]/g,'').trim();
+            const cleaned = plain.replace(/(?:[\s._|\[(-]+(?:2160p|1080p|720p|480p|4k|uhd|fhd|full[ .-]?hd|hd|sd|web[ .-]?dl|webrip|blu[ .-]?ray|brrip|hdr10?|x26[45]|h\.?26[45])[\])]*)+$/i,'')
+              .replace(/[\s._|–—-]+[\[(]?((?:19|20)\d{2})[\])]?$/,' ($1)')
+              .replace(/([\p{L}\d])\(((?:19|20)\d{2})\)$/u,'$1 ($2)')
+              .replace(/[._]+/g,' ').replace(/\s+[-–—|:]\s+/g,' ').replace(/\s+/g,' ').trim();
+            return cleaned || plain || title;
+          }
+
           async function readCatalog(response) {
             if (!response.ok || !response.body) throw new Error('Playlist request failed: HTTP ' + response.status);
             const input = Readable.fromWeb(response.body);
@@ -66,7 +76,7 @@ jobs:
             const titles = new Map();
             let pending = '';
             let hasHeader = false;
-            const shapes = [new Map(), new Map()];
+            const original = [new Set(), new Set()];
             const raw = [0,0];
             let films = 0;
             let shows = 0;
@@ -86,21 +96,24 @@ jobs:
               if (!name || name.length > 400 || name.includes('://')) continue;
               const isFilm = category === 'movie';
               raw[+isFilm]++;
-              const title = isFilm ? name : name.replace(/\s+S\d{1,3}\s*E\d{1,4}.*$/i, '').trim();
-              if (!title) continue;
-              const key = category + ':' + title.toLowerCase();
-              if (titles.has(key)) continue;
+              const previous = isFilm ? name : name.replace(/\s+S\d{1,3}\s*E\d{1,4}.*$/i, '').trim();
+              if (!previous) continue;
+              original[+isFilm].add(previous.toLowerCase());
+              const title = isFilm ? name : previous.replace(/[\s._\[(-]+(?:s(?:eason)?[ ._-]*\d{1,3}[ ._-]*e(?:p(?:isode)?)?[ ._-]*\d{1,5}|الموسم\s*\d+\s*[-: ]*الحلقة\s*\d+)(?!\d).*$/i,'').trim() || previous;
+              const key = category + ':' + identity(title);
               const art = isFilm && /\btvg-logo="https?:\/\/image\.tmdb\.org\/t\/p\/[^/"?]+\/([\w-]+\.(?:jpg|jpeg|png|webp))(?:\?[^\"]*)?"/i.exec(metadata)?.[1];
-              const group = shapes[+isFilm];
-              const shape = title.toLowerCase().replace(/\d+/g,'#').replace(/[^# ._()\-\[\]|]+/g,x=>['s','e','ep','x','season','episode','الحلقة','الموسم'].includes(x)?x:'*').slice(-38);
-              group.set(shape,(group.get(shape)||0)+1);
+              if (titles.has(key)) {
+                const row = titles.get(key);
+                if (art && !row[3]) row[3] = 'https://image.tmdb.org/t/p/w342/' + art;
+                continue;
+              }
               titles.set(key, [title, '', isFilm ? film : series, art ? 'https://image.tmdb.org/t/p/w342/' + art : '']);
               if (isFilm) films++;
               else shows++;
             }
             console.log('Playlist read to EOF: ' + bytes + ' bytes');
             console.log('Audit totals', JSON.stringify({rawSeries:raw[0],rawFilms:raw[1],films,shows}));
-            for (const group of shapes) console.log('Shapes',JSON.stringify([...group].sort((a,b)=>b[1]-a[1]).slice(0,16)));
+            console.log('Audit before normalization', JSON.stringify({films:original[1].size,shows:original[0].size}));
             if (pending) throw new Error('Incomplete final M3U entry');
             if (!hasHeader || !films || !shows) throw new Error('Playlist did not contain both movies and series');
             return { titles: [...titles.values()], counts: { movie: films, series: shows } };
@@ -109,6 +122,14 @@ jobs:
           async function run() {
             if (!token) throw new Error('Catalog upload secret missing');
             const authorization = 'Bearer ' + token;
+            if (process.env.AUTOMATIC === 'true') {
+              const day = ms => new Date(ms + 3 * 3600_000).toISOString().slice(0,10);
+              const live = await fetch('https://www.barqtv.sbs/library/catalog.json', {signal:AbortSignal.timeout(20000)});
+              if (live.ok && day((await live.json()).updatedAt * 1000) === day(Date.now())) {
+                console.log('Daily catalog already published in Riyadh.');
+                return;
+              }
+            }
             const response = await fetch(endpoint, { headers: { authorization }, redirect: 'manual', signal: AbortSignal.timeout(170_000) });
             const { titles, counts } = await readCatalog(response);
             if (process.env.AUDIT === 'true') return;
