@@ -1,4 +1,4 @@
-name: BARQ 20-minute catalog timer
+name: BARQ daily fallback catalog timer
 run-name: ${{ inputs.parent_run && format('Catalog timer after {0}', inputs.parent_run) || 'Start BARQ catalog timer' }}
 
 on:
@@ -53,8 +53,9 @@ jobs:
           }
           const imports = await recent('catalog-sync.yml');
           const label = 'Automatic catalog refresh · timer ' + runId;
-          const nearby = Date.now() - 18 * 60_000;
-          if (!imports.some(run => run.display_title === label || (Date.parse(run.created_at) >= nearby && (run.status !== 'completed' || run.conclusion === 'success')))) {
+          const day = time => new Date(time + 3 * 3600_000).toISOString().slice(0,10);
+          const today = day(Date.now());
+          if (!imports.some(run => run.display_title === label || (day(Date.parse(run.created_at)) === today && (run.event === 'schedule' || run.display_title.startsWith('Automatic catalog refresh'))))) {
             await dispatch('catalog-sync.yml', { timer_run: runId });
           } else {
             console.log('A current catalog refresh already exists. Skipping duplicate import.');
