@@ -41,14 +41,23 @@ jobs:
             if (!response.ok || !response.body) throw new Error('Playlist request failed: HTTP ' + response.status);
             const input = Readable.fromWeb(response.body);
             let bytes = 0;
-            const bounded = Readable.from((async function* () {
+            let lineBytes = 0;
+            const stream = Readable.from((async function* () {
               for await (const chunk of input) {
                 bytes += chunk.byteLength;
-                if (bytes > 150_000_000) throw new Error('Playlist exceeds 150 MB');
+                let start = 0;
+                for (;;) {
+                  const end = chunk.indexOf(10, start);
+                  lineBytes += (end < 0 ? chunk.length : end) - start;
+                  if (lineBytes > 1_048_576) throw new Error('Invalid M3U line over 1 MiB');
+                  if (end < 0) break;
+                  lineBytes = 0;
+                  start = end + 1;
+                }
                 yield chunk;
               }
             })());
-            const lines = createInterface({ input: bounded, crlfDelay: Infinity });
+            const lines = createInterface({ input: stream, crlfDelay: Infinity });
             const titles = new Map();
             let pending = '';
             let hasHeader = false;
@@ -74,10 +83,13 @@ jobs:
               const key = category + ':' + title.toLowerCase();
               if (titles.has(key)) continue;
               const art = isFilm && /\btvg-logo="https?:\/\/image\.tmdb\.org\/t\/p\/[^/"?]+\/([\w-]+\.(?:jpg|jpeg|png|webp))(?:\?[^\"]*)?"/i.exec(metadata)?.[1];
+              if (titles.size >= 250 * rowsPerPart) throw new Error('Catalog exceeds 100000 unique titles');
               titles.set(key, [title, '', isFilm ? film : series, art ? 'https://image.tmdb.org/t/p/w342/' + art : '']);
               if (isFilm) films++;
               else shows++;
             }
+            console.log('Playlist read to EOF: ' + bytes + ' bytes');
+            if (pending) throw new Error('Incomplete final M3U entry');
             if (!hasHeader || !films || !shows) throw new Error('Playlist did not contain both movies and series');
             return { titles: [...titles.values()], counts: { movie: films, series: shows } };
           }
