@@ -143,8 +143,14 @@ jobs:
             const authorization = 'Bearer ' + token;
             if (process.env.AUTOMATIC === 'true') {
               const day = ms => new Date(ms + 3 * 3600_000).toISOString().slice(0,10);
-              const live = await fetch('https://www.barqtv.sbs/library/catalog.json', {signal:AbortSignal.timeout(20000)});
-              if (live.ok && day((await live.json()).updatedAt * 1000) === day(Date.now())) {
+              let lastUpdate = 0;
+              for (let attempt = 0; attempt < 3 && !lastUpdate; attempt++) {
+                try {
+                  const live = await fetch('https://www.barqtv.sbs/library/catalog.json?check=' + Date.now(), {signal:AbortSignal.timeout(20000)});
+                  if (live.ok) lastUpdate = Number((await live.json()).updatedAt);
+                } catch { /* A temporary read failure must not block an import. */ }
+              }
+              if (day(lastUpdate * 1000) === day(Date.now())) {
                 console.log('Daily catalog already published in Riyadh.');
                 return;
               }
@@ -154,7 +160,7 @@ jobs:
             if (process.env.AUDIT === 'true') return;
             const runId = randomUUID();
             const parts = Math.ceil(titles.length / rowsPerPart);
-            if (parts > 250) throw new Error('Catalog exceeds its permitted size');
+            if (parts > 500) throw new Error('Catalog exceeds its permitted size');
             async function upload(data) {
               const res = await fetch(endpoint, {
                 method: 'POST', redirect: 'manual',
@@ -167,7 +173,13 @@ jobs:
             console.log('Parsed catalog: ' + counts.movie + ' movies, ' + counts.series + ' series');
             for (let part = 0; part < parts; part++) {
               const rows = titles.slice(part * rowsPerPart, (part + 1) * rowsPerPart);
-              await upload({ action: 'stage', part, rows });
+              for (let retry = 0; ; retry++) {
+                try { await upload({ action: 'stage', part, rows }); break; }
+                catch (error) {
+                  if (retry >= 2 || /HTTP 4/.test(error.message)) throw error;
+                  await new Promise(resolve => setTimeout(resolve, 1500 * (retry + 1)));
+                }
+              }
             }
             await upload({ action: 'commit', parts, counts });
             console.log('Catalog published successfully');
