@@ -1,0 +1,109 @@
+name: Refresh BARQ Library
+
+on:
+  schedule:
+    - cron: '7,27,47 * * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: barq-library-catalog
+  cancel-in-progress: false
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Fetch and refresh the catalog
+        env:
+          BARQ_CATALOG_UPLOAD_TOKEN: ${{ secrets.BARQ_CATALOG_UPLOAD_TOKEN }}
+        run: |
+          node --input-type=module <<'BARQ_SYNC'
+          import { createInterface } from 'node:readline';
+          import { Readable } from 'node:stream';
+          import { randomUUID } from 'node:crypto';
+          
+          const endpoint = 'https://www.barqtv.sbs/library/internal/catalog-sync';
+          const token = process.env.BARQ_CATALOG_UPLOAD_TOKEN;
+          const rowsPerPart = 400;
+          const film = 'فيلم';
+          const series = 'مسلسل';
+          
+          async function readCatalog(response) {
+            if (!response.ok || !response.body) throw new Error('Playlist request failed: HTTP ' + response.status);
+            const input = Readable.fromWeb(response.body);
+            let bytes = 0;
+            const bounded = Readable.from((async function* () {
+              for await (const chunk of input) {
+                bytes += chunk.byteLength;
+                if (bytes > 150_000_000) throw new Error('Playlist exceeds 150 MB');
+                yield chunk;
+              }
+            })());
+            const lines = createInterface({ input: bounded, crlfDelay: Infinity });
+            const titles = new Map();
+            let pending = '';
+            let hasHeader = false;
+            let films = 0;
+            let shows = 0;
+            for await (const line of lines) {
+              if (!hasHeader) {
+                if (!line.trimStart().startsWith('#EXTM3U')) throw new Error('Invalid M3U header');
+                hasHeader = true;
+                continue;
+              }
+              if (line.startsWith('#EXTINF:')) { pending = line; continue; }
+              if (!pending || !line.startsWith('http')) continue;
+              const metadata = pending;
+              pending = '';
+              const category = /^https?:\/\/[^/]+\/(movie|series)\//.exec(line)?.[1];
+              if (!category) continue;
+              const name = /^#EXTINF:(?:[^",]|"[^"]*")*,(.*)$/.exec(metadata)?.[1].trim();
+              if (!name || name.length > 400 || name.includes('://')) continue;
+              const isFilm = category === 'movie';
+              const title = isFilm ? name : name.replace(/\s+S\d{1,3}\s*E\d{1,4}.*$/i, '').trim();
+              if (!title) continue;
+              const key = category + ':' + title.toLowerCase();
+              if (titles.has(key)) continue;
+              const art = isFilm && /\btvg-logo="https?:\/\/image\.tmdb\.org\/t\/p\/[^/"?]+\/([\w-]+\.(?:jpg|jpeg|png|webp))(?:\?[^\"]*)?"/i.exec(metadata)?.[1];
+              titles.set(key, [title, '', isFilm ? film : series, art ? 'https://image.tmdb.org/t/p/w342/' + art : '']);
+              if (isFilm) films++;
+              else shows++;
+            }
+            if (!hasHeader || !films || !shows) throw new Error('Playlist did not contain both movies and series');
+            return { titles: [...titles.values()], counts: { movie: films, series: shows } };
+          }
+          
+          async function run() {
+            if (!token) throw new Error('Catalog upload secret missing');
+            const authorization = 'Bearer ' + token;
+            const response = await fetch(endpoint, { headers: { authorization }, redirect: 'manual', signal: AbortSignal.timeout(170_000) });
+            const { titles, counts } = await readCatalog(response);
+            const runId = randomUUID();
+            const parts = Math.ceil(titles.length / rowsPerPart);
+            if (parts > 250) throw new Error('Catalog exceeds its permitted size');
+            async function upload(data) {
+              const res = await fetch(endpoint, {
+                method: 'POST', redirect: 'manual',
+                headers: { authorization, 'content-type': 'application/json' },
+                body: JSON.stringify({ run: runId, ...data }),
+                signal: AbortSignal.timeout(18_000),
+              });
+              if (!res.ok) throw new Error(data.action + ' returned HTTP ' + res.status);
+            }
+            console.log('Parsed catalog: ' + counts.movie + ' movies, ' + counts.series + ' series');
+            for (let part = 0; part < parts; part++) {
+              const rows = titles.slice(part * rowsPerPart, (part + 1) * rowsPerPart);
+              await upload({ action: 'stage', part, rows });
+            }
+            await upload({ action: 'commit', parts, counts });
+            console.log('Catalog published successfully');
+          }
+          
+          try { await run(); } catch (error) {
+            console.error(error instanceof Error ? error.message : 'Catalog refresh failed');
+            process.exitCode = 1;
+          }
+          BARQ_SYNC
